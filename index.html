@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Enviar a Lichess · Ajedrez</title>
+<style>
+/* Puente entre la app de partidas (artefacto de Claude) y los estudios de Lichess.
+   Página estática: todo ocurre en el navegador con tu cuenta de Lichess; no hay servidor. */
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#f3f1ec;color:#222}
+header{background:#2f3b2f;color:#fff;padding:12px 16px}
+h1{margin:0;font-size:1.15rem}
+main{max-width:620px;margin:0 auto;padding:16px}
+.panel{background:#fff;border-radius:8px;padding:14px;box-shadow:0 1px 3px rgba(0,0,0,.12);margin-bottom:14px}
+h2{font-size:1rem;margin:0 0 8px}
+button,a.btn{font:inherit;min-height:44px;padding:8px 16px;border:1px solid #bbb;border-radius:6px;background:#fff;color:inherit;text-decoration:none;display:inline-flex;align-items:center;cursor:pointer}
+.primary{background:#2f3b2f!important;color:#fff!important;border-color:#2f3b2f!important;font-weight:600}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px}
+ul{padding-left:20px;margin:6px 0}
+li{margin:3px 0}
+.ok{color:#2b6e2f}.bad{color:#a02a1e}.muted{color:#666;font-size:.9rem}
+select,input{font:inherit;font-size:16px;padding:6px 8px;border:1px solid #bbb;border-radius:5px}
+</style>
+</head>
+<body>
+<header><h1>Enviar partidas a un estudio de Lichess</h1></header>
+<main>
+  <div class="panel" id="resumen"><p>Cargando…</p></div>
+  <div class="panel" id="estado" hidden></div>
+  <p class="muted" id="cuenta"></p>
+</main>
+<script>
+{
+const LICHESS = 'https://lichess.org';
+const CLIENT_ID = 'ajedrez-pgn-puente';
+const SCOPES = 'study:read study:write';
+const K = { token: 'puente:token', user: 'puente:user', payload: 'puente:payload', verifier: 'puente:verifier', state: 'puente:state', vis: 'puente:visibilidad' };
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const redirectUri = location.origin + location.pathname;
+
+// ---------- Datos que llegan desde la app: #d=<base64url de JSON {torneo, partidas:[pgn]}> ----------
+function decodePayload(hash) {
+  const m = /[#&]d=([A-Za-z0-9_-]+)/.exec(hash);
+  if (!m) return null;
+  const b64 = m[1].replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(b64 + '==='.slice((b64.length + 3) % 4));
+  const json = new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+  const p = JSON.parse(json);
+  if (!p || typeof p.torneo !== 'string' || !Array.isArray(p.partidas)) throw new Error('formato');
+  return { torneo: p.torneo.trim().slice(0, 100), partidas: p.partidas.filter((x) => typeof x === 'string' && x.trim()) };
+}
+
+// ---------- PGN: cabeceras y clave para no repetir partidas ----------
+function splitGames(pgn) {
+  return pgn.replace(/\r/g, '').split(/\n\s*\n(?=\[)/).map((g) => g.trim()).filter(Boolean);
+}
+function tags(game) {
+  const t = {};
+  for (const m of game.matchAll(/^\[(\w+)\s+"((?:[^"\\]|\\.)*)"\]/gm)) t[m[1]] = m[2].replace(/\\(.)/g, '$1');
+  return t;
+}
+const keyOf = (t) => [t.White, t.Black, t.Round, t.Date].map((v) => (v || '?').trim().toLowerCase()).join('|');
+const label = (t) => `${t.Round && t.Round !== '?' ? `R${t.Round} · ` : ''}${t.White || '?'} – ${t.Black || '?'}${t.Result ? ` (${t.Result})` : ''}`;
+
+// ---------- OAuth con PKCE (Lichess admite clientes sin registrar) ----------
+function rand(n) { const a = new Uint8Array(n); crypto.getRandomValues(a); return b64url(a); }
+function b64url(bytes) { return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
+async function login() {
+  const verifier = rand(48), state = rand(16);
+  const challenge = b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))));
+  sessionStorage.setItem(K.verifier, verifier);
+  sessionStorage.setItem(K.state, state);
+  const q = new URLSearchParams({ response_type: 'code', client_id: CLIENT_ID, redirect_uri: redirectUri, scope: SCOPES,
+    code_challenge_method: 'S256', code_challenge: challenge, state });
+  location.href = `${LICHESS}/oauth?${q}`;
+}
+async function finishLogin(params) {
+  if (params.get('state') !== sessionStorage.getItem(K.state)) throw new Error('La respuesta de Lichess no coincide. Vuelve a entrar.');
+  const res = await fetch(`${LICHESS}/api/token`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ grant_type: 'authorization_code', code: params.get('code'), code_verifier: sessionStorage.getItem(K.verifier),
+      client_id: CLIENT_ID, redirect_uri: redirectUri }) });
+  if (!res.ok) throw new Error('Lichess no ha dado acceso. Vuelve a intentarlo.');
+  const { access_token } = await res.json();
+  localStorage.setItem(K.token, access_token);
+  const me = await api('/api/account');
+  localStorage.setItem(K.user, me.username);
+}
+
+// ---------- API de Lichess (una petición cada vez, como pide su documentación) ----------
+async function api(path, { method = 'GET', form, text = false } = {}) {
+  const headers = { Authorization: `Bearer ${localStorage.getItem(K.token)}` };
+  let body;
+  if (form) { body = new URLSearchParams(form); headers['Content-Type'] = 'application/x-www-form-urlencoded'; }
+  const res = await fetch(LICHESS + path, { method, headers, body });
+  if (res.status === 401) { localStorage.removeItem(K.token); throw new Error('Tu sesión de Lichess ha caducado: vuelve a entrar.'); }
+  if (res.status === 429) throw new Error('Lichess pide esperar un minuto (demasiadas peticiones). Vuelve a pulsar en un rato.');
+  if (!res.ok) {
+    const e = await res.json().catch(() => ({}));
+    throw new Error(`Lichess respondió con un error (${res.status})${e.error ? `: ${typeof e.error === 'string' ? e.error : JSON.stringify(e.error)}` : ''}.`);
+  }
+  if (res.status === 204) return null;
+  return text ? res.text() : res.json();
+}
+async function myStudies(user) {
+  const txt = await api(`/api/study/by/${encodeURIComponent(user)}`, { text: true });
+  return txt.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
+}
+
+// ---------- Envío ----------
+async function send(payload, visibility) {
+  const out = $('estado');
+  out.hidden = false;
+  const log = [];
+  const show = (extra = '') => { out.innerHTML = `<h2>Enviando…</h2><ul>${log.join('')}</ul>${extra}`; };
+  const user = localStorage.getItem(K.user);
+  const games = payload.partidas.flatMap(splitGames);
+
+  log.push(`<li>Buscando tu estudio «${esc(payload.torneo)}»…</li>`); show();
+  const all = await myStudies(user);
+  // Puede haber «Torneo», «Torneo (2)»… si se llenó (máximo 64 partidas por estudio).
+  const family = all.filter((s) => s.name === payload.torneo || s.name.startsWith(payload.torneo + ' (')).sort((a, b) => a.name.localeCompare(b.name, 'es', { numeric: true }));
+  const existing = new Set();
+  const studies = [];
+  for (const s of family) {
+    const pgn = await api(`/api/study/${s.id}.pgn`, { text: true });
+    const chapters = splitGames(pgn);
+    chapters.forEach((g) => existing.add(keyOf(tags(g))));
+    studies.push({ id: s.id, name: s.name, count: chapters.length });
+  }
+  const todo = [], skipped = [];
+  for (const g of games) (existing.has(keyOf(tags(g))) ? skipped : todo).push(g);
+  skipped.forEach((g) => log.push(`<li class="muted">Ya estaba: ${esc(label(tags(g)))}</li>`));
+
+  let target = studies.find((s) => s.count < 64);
+  let created = false;
+  const done = [];
+  for (const g of todo) {
+    if (!target || target.count >= 64) {
+      const name = studies.length ? `${payload.torneo} (${studies.length + 1})` : payload.torneo;
+      log.push(`<li>Creando el estudio «${esc(name)}»…</li>`); show();
+      const { id } = await api('/api/study', { method: 'POST', form: { name, visibility, computer: 'everyone', explorer: 'everyone',
+        cloneable: 'owner', shareable: 'everyone', chat: 'member' } });
+      target = { id, name, count: 1, isNew: true };
+      studies.push(target);
+      created = true;
+    }
+    await api(`/api/study/${target.id}/import-pgn`, { method: 'POST', form: { pgn: g } });
+    target.count++;
+    existing.add(keyOf(tags(g)));
+    done.push(target);
+    log.push(`<li class="ok">✓ Añadida: ${esc(label(tags(g)))}</li>`); show();
+  }
+  // Un estudio nuevo nace con un capítulo vacío («Chapter 1»): se quita si está.
+  for (const s of studies.filter((x) => x.isNew)) {
+    try {
+      const pgn = await api(`/api/study/${s.id}.pgn`, { text: true });
+      for (const g of splitGames(pgn)) {
+        const t = tags(g);
+        const ch = /\/study\/\w{8}\/(\w{8})/.exec(t.ChapterURL || '')?.[1];
+        if (ch && isEmpty(g)) await api(`/api/study/${s.id}/${ch}`, { method: 'DELETE' });
+      }
+    } catch { /* si no se puede, queda un capítulo vacío: no pasa nada */ }
+  }
+  const links = [...new Set((done.length ? done : studies).map((s) => s.id))]
+    .map((id) => studies.find((s) => s.id === id))
+    .map((s) => `<a class="btn primary" href="${LICHESS}/study/${esc(s.id)}">Abrir «${esc(s.name)}» en Lichess ↗</a>`).join(' ');
+  out.innerHTML = `<h2>${todo.length ? `Listo: ${todo.length} partida${todo.length > 1 ? 's' : ''} añadida${todo.length > 1 ? 's' : ''}` : 'No había partidas nuevas'}</h2>
+    <ul>${log.filter((l) => !l.includes('Buscando') && !l.includes('Creando')).join('')}</ul>
+    ${created ? '<p class="muted">Se ha creado el estudio porque no existía ninguno con ese nombre en tu cuenta.</p>' : ''}
+    <div class="row">${links}</div>
+    <p class="muted">Ya puedes volver a la app para la siguiente partida.</p>`;
+  history.replaceState(null, '', redirectUri);
+  localStorage.removeItem(K.payload);
+}
+function isEmpty(game) {
+  const moves = game.replace(/^\[.*\]\s*$/gm, '').replace(/\{[^}]*\}/g, '').replace(/\*|1-0|0-1|1\/2-1\/2/g, '').trim();
+  return moves === '';
+}
+
+// ---------- Pantalla ----------
+function render(payload) {
+  const user = localStorage.getItem(K.user);
+  const token = localStorage.getItem(K.token);
+  $('cuenta').innerHTML = token && user
+    ? `Conectado a Lichess como <strong>${esc(user)}</strong>. <a href="#" id="salir">Desconectar</a>`
+    : 'Esta página no guarda nada fuera de tu navegador; el acceso a Lichess se puede retirar en lichess.org → Preferencias → Seguridad.';
+  $('salir')?.addEventListener('click', (e) => { e.preventDefault(); localStorage.removeItem(K.token); localStorage.removeItem(K.user); render(payload); });
+  const r = $('resumen');
+  if (!payload) {
+    r.innerHTML = '<h2>No hay partidas que enviar</h2><p>Abre esta página desde la app de partidas con el botón «Enviar al estudio del torneo».</p>';
+    return;
+  }
+  const games = payload.partidas.flatMap(splitGames);
+  const vis = localStorage.getItem(K.vis) || 'private';
+  r.innerHTML = `<h2>Estudio: «${esc(payload.torneo)}»</h2>
+    <p>${games.length} partida${games.length > 1 ? 's' : ''}:</p>
+    <ul>${games.map((g) => `<li>${esc(label(tags(g)))}</li>`).join('')}</ul>
+    <p class="muted">Si el estudio no existe en tu cuenta, se crea. Las partidas que ya estén no se repiten.</p>
+    <label>Si hay que crearlo, que sea:
+      <select id="vis"><option value="private">privado (solo tú)</option><option value="unlisted">oculto (quien tenga el enlace)</option><option value="public">público</option></select>
+    </label>
+    <div class="row">${token && user ? '<button class="primary" id="enviar">Enviar a Lichess</button>' : '<button class="primary" id="entrar">Entrar con Lichess y enviar</button>'}</div>`;
+  $('vis').value = vis;
+  $('vis').onchange = (e) => localStorage.setItem(K.vis, e.target.value);
+  $('entrar')?.addEventListener('click', () => { localStorage.setItem(K.payload, JSON.stringify(payload)); login().catch(fail); });
+  $('enviar')?.addEventListener('click', (e) => { e.target.disabled = true; send(payload, $('vis').value).catch(fail).finally(() => (e.target.disabled = false)); });
+}
+function fail(e) {
+  const out = $('estado');
+  out.hidden = false;
+  out.innerHTML += `<p class="bad">${esc(e.message || 'Algo ha fallado. Vuelve a intentarlo.')}</p>`;
+}
+
+// Si la página ya estaba abierta y llega otro enlace (solo cambia el #), se vuelve a leer.
+window.addEventListener('hashchange', () => location.reload());
+
+(async () => {
+  let payload = null;
+  try { payload = decodePayload(location.hash); if (payload) localStorage.setItem(K.payload, JSON.stringify(payload)); }
+  catch { $('resumen').innerHTML = '<p class="bad">El enlace está incompleto o dañado. Vuelve a pulsarlo desde la app.</p>'; return; }
+  const params = new URLSearchParams(location.search);
+  if (params.get('code')) {
+    payload = JSON.parse(localStorage.getItem(K.payload) || 'null');
+    try { await finishLogin(params); history.replaceState(null, '', redirectUri); }
+    catch (e) { render(payload); fail(e); return; }
+    render(payload);
+    if (payload) $('enviar')?.click(); // tras entrar, se envía directamente
+    return;
+  }
+  if (params.get('error')) { render(JSON.parse(localStorage.getItem(K.payload) || 'null')); fail(new Error('No se ha dado permiso en Lichess.')); return; }
+  render(payload || JSON.parse(localStorage.getItem(K.payload) || 'null'));
+})();
+}
+</script>
+</body>
+</html>
