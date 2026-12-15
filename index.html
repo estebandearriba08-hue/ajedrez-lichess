@@ -35,6 +35,10 @@ select,input{font:inherit;font-size:16px;padding:6px 8px;border:1px solid #bbb;b
 const LICHESS = 'https://lichess.org';
 const CLIENT_ID = 'ajedrez-pgn-puente';
 const SCOPES = 'study:read study:write';
+// Solo se envía a esta cuenta de Lichess (id en minúsculas). Cualquier otra se rechaza.
+const CUENTA = 'dearriba1';
+const esMiCuenta = (u) => String(u || '').toLowerCase() === CUENTA;
+function olvidarCuenta() { localStorage.removeItem(K.token); localStorage.removeItem(K.user); }
 const K = { token: 'puente:token', user: 'puente:user', payload: 'puente:payload', verifier: 'puente:verifier', state: 'puente:state', vis: 'puente:visibilidad' };
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -85,6 +89,12 @@ async function finishLogin(params) {
   const { access_token } = await res.json();
   localStorage.setItem(K.token, access_token);
   const me = await api('/api/account');
+  if (!esMiCuenta(me.id || me.username)) {
+    // Se retira el permiso que acaba de dar esa otra cuenta y no se guarda nada.
+    await fetch(`${LICHESS}/api/token`, { method: 'DELETE', headers: { Authorization: `Bearer ${access_token}` } }).catch(() => {});
+    olvidarCuenta();
+    throw new Error(`Esta página solo envía partidas a la cuenta de Lichess «${CUENTA}», y has entrado como «${me.username}». Cierra la sesión de esa cuenta en lichess.org, entra con «${CUENTA}» y vuelve a pulsar el botón.`);
+  }
   localStorage.setItem(K.user, me.username);
 }
 
@@ -112,6 +122,16 @@ async function myStudies(user) {
 async function send(payload, visibility) {
   const out = $('estado');
   out.hidden = false;
+  if (!esMiCuenta(localStorage.getItem(K.user))) {
+    olvidarCuenta();
+    throw new Error(`Solo se puede enviar a la cuenta «${CUENTA}». Vuelve a entrar con ella.`);
+  }
+  // Se comprueba con Lichess a quién pertenece el acceso guardado antes de tocar nada.
+  const me = await api('/api/account');
+  if (!esMiCuenta(me.id || me.username)) {
+    olvidarCuenta();
+    throw new Error(`El acceso guardado no es de la cuenta «${CUENTA}». Vuelve a entrar con ella.`);
+  }
   const log = [];
   const show = (extra = '') => { out.innerHTML = `<h2>Enviando…</h2><ul>${log.join('')}</ul>${extra}`; };
   const user = localStorage.getItem(K.user);
@@ -197,11 +217,11 @@ function render(payload) {
   r.innerHTML = `<h2>Estudio: «${esc(payload.torneo)}»</h2>
     <p>${games.length} partida${games.length > 1 ? 's' : ''}:</p>
     <ul>${games.map((g) => `<li>${esc(label(tags(g)))}</li>`).join('')}</ul>
-    <p class="muted">Si el estudio no existe en tu cuenta, se crea. Las partidas que ya estén no se repiten.</p>
+    <p class="muted">Se envía <strong>solo a la cuenta de Lichess «${CUENTA}»</strong>. Si el estudio no existe, se crea. Las partidas que ya estén no se repiten.</p>
     <label>Si hay que crearlo, que sea:
       <select id="vis"><option value="private">privado (solo tú)</option><option value="unlisted">oculto (quien tenga el enlace)</option><option value="public">público</option></select>
     </label>
-    <div class="row">${token && user ? '<button class="primary" id="enviar">Enviar a Lichess</button>' : '<button class="primary" id="entrar">Entrar con Lichess y enviar</button>'}</div>`;
+    <div class="row">${token && esMiCuenta(user) ? '<button class="primary" id="enviar">Enviar a Lichess</button>' : '<button class="primary" id="entrar">Entrar con Lichess y enviar</button>'}</div>`;
   $('vis').value = vis;
   $('vis').onchange = (e) => localStorage.setItem(K.vis, e.target.value);
   $('entrar')?.addEventListener('click', () => { localStorage.setItem(K.payload, JSON.stringify(payload)); login().catch(fail); });
