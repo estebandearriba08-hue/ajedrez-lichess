@@ -77,6 +77,7 @@ async function login() {
   sessionStorage.setItem(K.verifier, verifier);
   sessionStorage.setItem(K.state, state);
   const q = new URLSearchParams({ response_type: 'code', client_id: CLIENT_ID, redirect_uri: redirectUri, scope: SCOPES,
+    username: CUENTA, // si hay otra cuenta abierta en Lichess, indica que hay que entrar con esta
     code_challenge_method: 'S256', code_challenge: challenge, state });
   location.href = `${LICHESS}/oauth?${q}`;
 }
