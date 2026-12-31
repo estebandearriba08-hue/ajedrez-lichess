@@ -43,6 +43,8 @@ const K = { acceso: 'puente:acceso', user: 'puente:user', payload: 'puente:paylo
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const redirectUri = location.origin + location.pathname;
+// Dentro de la web propia esta página está en la carpeta «enviar» y se vuelve a la app con un botón.
+const VOLVER = /\/enviar\/(index\.html)?$/.test(location.pathname) ? '<a class="btn" href="../">Volver a mis partidas</a>' : '';
 
 // ---------- Datos que llegan desde la app: #d=<base64url de JSON {torneo, partidas:[pgn]}> ----------
 function decodePayload(hash) {
@@ -76,13 +78,19 @@ function jugadasDe(game) {
   for (let antes = ''; antes !== t;) { antes = t; t = t.replace(/\([^()]*\)/g, ' '); }
   return t.replace(/\$\d+|\d+\.+|[!?+#]/g, ' ').split(/\s+/).filter((x) => x && !/^(\*|1-0|0-1|1\/2-1\/2)$/.test(x));
 }
+// Tiempos de reloj, para saber si una partida ya enviada ha cambiado.
+const relojes = (game) => [...game.matchAll(/\[%clk\s+([\d:]+)/g)].map((m) => m[1].split(':').reduce((a, x) => a * 60 + Number(x), 0)).join(' ');
 // Capítulo vacío que crea Lichess con el estudio. Una incomparecencia (1-0 sin jugadas) no lo es.
 function isEmpty(game) {
   const t = tags(game);
   return !jugadasDe(game).length && (!t.Result || t.Result === '*');
 }
 // Número de un estudio del torneo: «Open» es el 1, «Open (2)» el 2. «Open (juvenil)» es otro torneo: null.
+// No cuentan mayúsculas, acentos ni espacios de más: «Provincial Por equipos» es «Provincial por equipos».
+const igualar = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
 function numeroEstudio(nombre, torneo) {
+  nombre = igualar(nombre);
+  torneo = igualar(torneo);
   if (nombre === torneo) return 1;
   if (!nombre.startsWith(torneo + ' (')) return null;
   const m = /^\((\d+)\)$/.exec(nombre.slice(torneo.length + 1));
@@ -93,10 +101,22 @@ function tags(game) {
   for (const m of game.matchAll(/^\[(\w+)\s+"((?:[^"\\]|\\.)*)"\]/gm)) t[m[1]] = m[2].replace(/\\(.)/g, '$1');
   return t;
 }
-// Con las primeras jugadas: dos partidas sin datos, o de la misma ronda, no se confunden.
+const dato = (v) => (v && v !== '?' && !/^\?{4}/.test(v) ? igualar(v) : '');
+// Qué partida es: ronda y jugadores. Sin esos datos se reconoce por las primeras jugadas.
 function keyOf(game) {
   const t = tags(game);
-  return [t.White, t.Black, t.Round, t.Date].map((v) => (v || '?').trim().toLowerCase()).join('|') + '|' + jugadasDe(game).slice(0, 16).join(' ');
+  const quien = [t.Round, t.White, t.Black].map(dato);
+  return quien.every(Boolean) ? quien.join('|') : [...quien, dato(t.Date), jugadasDe(game).slice(0, 16).join(' ')].join('|');
+}
+// ¿Dicen lo mismo? Jugadas, tiempos y resultado.
+const contenido = (game) => [jugadasDe(game).join(' '), relojes(game), tags(game).Result || '*'].join('|');
+const capituloDe = (game) => /\/study\/(\w{8})\/(\w{8})/.exec(tags(game).ChapterURL || '');
+// Nombre del capítulo: «Ronda 5 · Blancas – Negras».
+function nombreCapitulo(game) {
+  const t = tags(game);
+  const ronda = dato(t.Round) ? `Ronda ${t.Round.trim()}` : '';
+  const quien = dato(t.White) || dato(t.Black) ? `${t.White || '?'} – ${t.Black || '?'}` : '';
+  return [ronda, quien].filter(Boolean).join(' · ').slice(0, 100);
 }
 const label = (t) => `${t.Round && t.Round !== '?' ? `R${t.Round} · ` : ''}${t.White || '?'} – ${t.Black || '?'}${t.Result ? ` (${t.Result})` : ''}`;
 
@@ -106,20 +126,22 @@ function b64url(bytes) { return btoa(String.fromCharCode(...bytes)).replace(/\+/
 async function login() {
   const verifier = rand(48), state = rand(16);
   const challenge = b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))));
-  sessionStorage.setItem(K.verifier, verifier);
-  sessionStorage.setItem(K.state, state);
+  localStorage.setItem(K.verifier, verifier);
+  localStorage.setItem(K.state, state);
   const q = new URLSearchParams({ response_type: 'code', client_id: CLIENT_ID, redirect_uri: redirectUri, scope: SCOPES,
     username: CUENTA, // si hay otra cuenta abierta en Lichess, indica que hay que entrar con esta
     code_challenge_method: 'S256', code_challenge: challenge, state });
   location.href = `${LICHESS}/oauth?${q}`;
 }
 async function finishLogin(params) {
-  if (params.get('state') !== sessionStorage.getItem(K.state)) throw new Error('La respuesta de Lichess no coincide. Vuelve a entrar.');
+  if (params.get('state') !== localStorage.getItem(K.state)) throw new Error('La respuesta de Lichess no coincide. Vuelve a entrar.');
   const res = await fetch(`${LICHESS}/api/token`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ grant_type: 'authorization_code', code: params.get('code'), code_verifier: sessionStorage.getItem(K.verifier),
+    body: JSON.stringify({ grant_type: 'authorization_code', code: params.get('code'), code_verifier: localStorage.getItem(K.verifier),
       client_id: CLIENT_ID, redirect_uri: redirectUri }) });
   if (!res.ok) throw new Error('Lichess no ha dado acceso. Vuelve a intentarlo.');
   const { access_token } = await res.json();
+  localStorage.removeItem(K.verifier);
+  localStorage.removeItem(K.state);
   localStorage.setItem(K.acceso, access_token);
   const me = await api('/api/account');
   if (!esMiCuenta(me.id || me.username)) {
@@ -152,7 +174,7 @@ async function myStudies(user) {
 }
 
 // ---------- Envío ----------
-async function send(payload, visibility) {
+async function send(payload, visibility, cambiar = false) {
   const out = $('estado');
   out.hidden = false;
   if (!esMiCuenta(localStorage.getItem(K.user))) {
@@ -174,16 +196,21 @@ async function send(payload, visibility) {
   const all = await myStudies(user);
   // Puede haber «Torneo», «Torneo (2)»… si se llenó (máximo 64 partidas por estudio).
   const family = all.map((s) => ({ ...s, n: numeroEstudio(s.name, payload.torneo) })).filter((s) => s.n !== null).sort((a, b) => a.n - b.n);
-  const existing = new Set();
+  const existing = new Map(); // partida → cómo está en Lichess
   const studies = [];
   for (const s of family) {
     const pgn = await api(`/api/study/${s.id}.pgn`, { text: true });
     const chapters = splitGames(pgn);
-    chapters.forEach((g) => existing.add(keyOf(g)));
+    chapters.forEach((g) => existing.set(keyOf(g), g));
     studies.push({ id: s.id, name: s.name, n: s.n, count: chapters.length });
   }
-  const todo = [], skipped = [];
-  for (const g of games) (existing.has(keyOf(g)) ? skipped : todo).push(g);
+  const todo = [], skipped = [], distintas = [];
+  for (const g of games) {
+    const antes = existing.get(keyOf(g));
+    if (!antes) todo.push(g);
+    else if (contenido(antes) === contenido(g)) skipped.push(g);
+    else (cambiar && capituloDe(antes) ? todo : distintas).push(g);
+  }
   skipped.forEach((g) => log.push(`<li class="muted">Ya estaba: ${esc(label(tags(g)))}</li>`));
 
   let target = studies.find((s) => s.count < 64);
@@ -200,9 +227,14 @@ async function send(payload, visibility) {
       studies.push(target);
       created = true;
     }
-    await api(`/api/study/${target.id}/import-pgn`, { method: 'POST', form: { pgn: g } });
+    const nombre = nombreCapitulo(g);
+    const res = await api(`/api/study/${target.id}/import-pgn`, { method: 'POST', form: nombre ? { pgn: g, name: nombre } : { pgn: g } });
+    if (res?.error) throw new Error(`Lichess no ha aceptado «${label(tags(g))}»: ${res.error}`);
     target.count++;
-    existing.add(keyOf(g));
+    // Si sustituye a otra, la de antes se quita cuando la nueva ya está puesta.
+    const vieja = existing.get(keyOf(g)) && capituloDe(existing.get(keyOf(g)));
+    if (vieja) await api(`/api/study/${vieja[1]}/${vieja[2]}`, { method: 'DELETE' });
+    existing.set(keyOf(g), g);
     done.push(target);
     log.push(`<li class="ok">✓ Añadida: ${esc(label(tags(g)))}</li>`); show();
   }
@@ -217,14 +249,20 @@ async function send(payload, visibility) {
       }
     } catch { /* si no se puede, queda un capítulo vacío: no pasa nada */ }
   }
+  const aviso = distintas.length ? `<p class="bad">Ya estaba${distintas.length > 1 ? 'n' : ''} en el estudio, pero con otras jugadas, tiempos o resultado: ${distintas.map((g) => esc(label(tags(g)))).join('; ')}.</p>
+    <div class="row"><button id="cambiar">Cambiar por lo que envío ahora</button></div>
+    <p class="muted">Se quita el capítulo de antes, con las notas que tuviera en Lichess.</p>` : '';
   const links = [...new Set((done.length ? done : studies).map((s) => s.id))]
     .map((id) => studies.find((s) => s.id === id))
     .map((s) => `<a class="btn primary" href="${LICHESS}/study/${esc(s.id)}">Abrir «${esc(s.name)}» en Lichess ↗</a>`).join(' ');
-  out.innerHTML = `<h2>${todo.length ? `Listo: ${todo.length} partida${todo.length > 1 ? 's' : ''} añadida${todo.length > 1 ? 's' : ''}` : 'No había partidas nuevas'}</h2>
+  $('resumen').hidden = true; // ya está hecho: queda solo el resultado
+  out.innerHTML = `<h2>${todo.length ? `Listo: ${todo.length} partida${todo.length > 1 ? 's' : ''} añadida${todo.length > 1 ? 's' : ''}` : distintas.length ? 'Una pregunta antes de seguir' : 'No había partidas nuevas'}</h2>
     <ul>${log.filter((l) => !l.includes('Buscando') && !l.includes('Creando')).join('')}</ul>
     ${created ? '<p class="muted">Se ha creado el estudio porque no existía ninguno con ese nombre en tu cuenta.</p>' : ''}
-    <div class="row">${links}</div>
+    ${aviso}
+    <div class="row">${links}${VOLVER}</div>
     <p class="muted">Ya puedes volver a la app para la siguiente partida.</p>`;
+  $('cambiar')?.addEventListener('click', (e) => { e.target.disabled = true; send(payload, visibility, true).catch(fail); });
   history.replaceState(null, '', redirectUri);
   localStorage.removeItem(K.payload);
 }
@@ -246,12 +284,12 @@ function render(payload) {
   const vis = localStorage.getItem(K.vis) || 'private';
   r.innerHTML = `<h2>Estudio: «${esc(payload.torneo)}»</h2>
     <p>${games.length} partida${games.length > 1 ? 's' : ''}:</p>
-    <ul>${games.map((g) => `<li>${esc(label(tags(g)))}</li>`).join('')}</ul>
-    <p class="muted">Se envía <strong>solo a la cuenta de Lichess «${CUENTA}»</strong>. Si el estudio no existe, se crea. Las partidas que ya estén no se repiten.</p>
+    <ul>${games.map((g) => `<li>${esc(nombreCapitulo(g) || 'Partida sin datos')}</li>`).join('')}</ul>
+    <p class="muted">Se envía <strong>solo a la cuenta de Lichess «${CUENTA}»</strong>. Si el estudio no existe, se crea. Cada ronda va en su capítulo. Las partidas que ya estén no se repiten.</p>
     <label>Si hay que crearlo, que sea:
       <select id="vis"><option value="private">privado (solo tú)</option><option value="unlisted">oculto (quien tenga el enlace)</option><option value="public">público</option></select>
     </label>
-    <div class="row">${token && esMiCuenta(user) ? '<button class="primary" id="enviar">Enviar a Lichess</button>' : '<button class="primary" id="entrar">Entrar con Lichess y enviar</button>'}</div>`;
+    <div class="row">${token && esMiCuenta(user) ? '<button class="primary" id="enviar">Enviar a Lichess</button>' : '<button class="primary" id="entrar">Entrar con Lichess y enviar</button>'}${VOLVER}</div>`;
   $('vis').value = vis;
   $('vis').onchange = (e) => localStorage.setItem(K.vis, e.target.value);
   $('entrar')?.addEventListener('click', () => { localStorage.setItem(K.payload, JSON.stringify(payload)); login().catch(fail); });
