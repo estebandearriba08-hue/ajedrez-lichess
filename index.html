@@ -35,11 +35,10 @@ select,input{font:inherit;font-size:16px;padding:6px 8px;border:1px solid #bbb;b
 const LICHESS = 'https://lichess.org';
 const CLIENT_ID = 'ajedrez-pgn-puente';
 const SCOPES = 'study:read study:write';
-// Solo se envía a esta cuenta de Lichess (id en minúsculas). Cualquier otra se rechaza.
-const CUENTA = 'dearriba1';
-const esMiCuenta = (u) => String(u || '').toLowerCase() === CUENTA;
+// Todo se envía a la cuenta con la que se ha entrado. Para usar otra hay que cerrar sesión.
+const mismaCuenta = (a, b) => String(a || '').toLowerCase() === String(b || '').toLowerCase();
 function olvidarCuenta() { localStorage.removeItem(K.acceso); localStorage.removeItem(K.user); }
-const K = { acceso: 'puente:acceso', user: 'puente:user', payload: 'puente:payload', verifier: 'puente:verifier', state: 'puente:state', vis: 'puente:visibilidad' };
+const K = { acceso: 'puente:acceso', user: 'puente:user', payload: 'puente:payload', verifier: 'puente:verifier', state: 'puente:state', pedida: 'puente:pedida', vis: 'puente:visibilidad' };
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const redirectUri = location.origin + location.pathname;
@@ -123,13 +122,15 @@ const label = (t) => `${t.Round && t.Round !== '?' ? `R${t.Round} · ` : ''}${t.
 // ---------- OAuth con PKCE (Lichess admite clientes sin registrar) ----------
 function rand(n) { const a = new Uint8Array(n); crypto.getRandomValues(a); return b64url(a); }
 function b64url(bytes) { return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
-async function login() {
+// `usuario`: con quién se quiere entrar. Si en el navegador hay otra cuenta de Lichess abierta, Lichess pide cambiar.
+async function login(usuario = localStorage.getItem(K.user) || '') {
   const verifier = rand(48), state = rand(16);
   const challenge = b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))));
   localStorage.setItem(K.verifier, verifier);
   localStorage.setItem(K.state, state);
+  localStorage.setItem(K.pedida, usuario);
   const q = new URLSearchParams({ response_type: 'code', client_id: CLIENT_ID, redirect_uri: redirectUri, scope: SCOPES,
-    username: CUENTA, // si hay otra cuenta abierta en Lichess, indica que hay que entrar con esta
+    ...(usuario ? { username: usuario } : {}),
     code_challenge_method: 'S256', code_challenge: challenge, state });
   location.href = `${LICHESS}/oauth?${q}`;
 }
@@ -144,13 +145,21 @@ async function finishLogin(params) {
   localStorage.removeItem(K.state);
   localStorage.setItem(K.acceso, access_token);
   const me = await api('/api/account');
-  if (!esMiCuenta(me.id || me.username)) {
+  const pedida = localStorage.getItem(K.pedida);
+  if (pedida && !mismaCuenta(me.username, pedida)) {
     // Se retira el permiso que acaba de dar esa otra cuenta y no se guarda nada.
     await fetch(`${LICHESS}/api/token`, { method: 'DELETE', headers: { Authorization: `Bearer ${access_token}` } }).catch(() => {});
     olvidarCuenta();
-    throw new Error(`Esta página solo envía partidas a la cuenta de Lichess «${CUENTA}», y has entrado como «${me.username}». Cierra la sesión de esa cuenta en lichess.org, entra con «${CUENTA}» y vuelve a pulsar el botón.`);
+    throw new Error(`Querías entrar como «${pedida}», pero en Lichess está abierta la cuenta «${me.username}». Ciérrala en lichess.org y vuelve a intentarlo.`);
   }
   localStorage.setItem(K.user, me.username);
+}
+/** Cierra la sesión: retira el permiso en Lichess y olvida la cuenta y lo que hubiera a medias. */
+async function salir() {
+  const acceso = localStorage.getItem(K.acceso);
+  if (acceso) await fetch(`${LICHESS}/api/token`, { method: 'DELETE', headers: { Authorization: `Bearer ${acceso}` } }).catch(() => {});
+  olvidarCuenta();
+  localStorage.removeItem(K.payload);
 }
 
 // ---------- API de Lichess (una petición cada vez, como pide su documentación) ----------
@@ -177,15 +186,11 @@ async function myStudies(user) {
 async function send(payload, visibility, cambiar = false) {
   const out = $('estado');
   out.hidden = false;
-  if (!esMiCuenta(localStorage.getItem(K.user))) {
-    olvidarCuenta();
-    throw new Error(`Solo se puede enviar a la cuenta «${CUENTA}». Vuelve a entrar con ella.`);
-  }
   // Se comprueba con Lichess a quién pertenece el acceso guardado antes de tocar nada.
   const me = await api('/api/account');
-  if (!esMiCuenta(me.id || me.username)) {
+  if (!mismaCuenta(me.username, localStorage.getItem(K.user))) {
     olvidarCuenta();
-    throw new Error(`El acceso guardado no es de la cuenta «${CUENTA}». Vuelve a entrar con ella.`);
+    throw new Error('El acceso guardado es de otra cuenta. Vuelve a entrar.');
   }
   const log = [];
   const show = (extra = '') => { out.innerHTML = `<h2>Enviando…</h2><ul>${log.join('')}</ul>${extra}`; };
@@ -272,12 +277,13 @@ function render(payload) {
   const user = localStorage.getItem(K.user);
   const token = localStorage.getItem(K.acceso);
   $('cuenta').innerHTML = token && user
-    ? `Conectado a Lichess como <strong>${esc(user)}</strong>. <a href="#" id="salir">Desconectar</a>`
+    ? `Conectado a Lichess como <strong>${esc(user)}</strong>. <a href="#" id="salir">Cerrar sesión</a>`
     : 'Esta página no guarda nada fuera de tu navegador; el acceso a Lichess se puede retirar en lichess.org → Preferencias → Seguridad.';
-  $('salir')?.addEventListener('click', (e) => { e.preventDefault(); localStorage.removeItem(K.acceso); localStorage.removeItem(K.user); render(payload); });
+  $('salir')?.addEventListener('click', (e) => { e.preventDefault(); salir().then(() => (VOLVER ? location.replace('../') : render(payload))); });
   const r = $('resumen');
   if (!payload) {
-    r.innerHTML = '<h2>No hay partidas que enviar</h2><p>Abre esta página desde la app de partidas con el botón «Enviar al estudio del torneo».</p>';
+    r.innerHTML = VOLVER ? `<h2>Lichess</h2><div class="row">${VOLVER}</div>`
+      : '<h2>No hay partidas que enviar</h2><p>Abre esta página desde la app de partidas con el botón «Enviar a Lichess».</p>';
     return;
   }
   const games = payload.partidas.flatMap(splitGames);
@@ -285,14 +291,20 @@ function render(payload) {
   r.innerHTML = `<h2>Estudio: «${esc(payload.torneo)}»</h2>
     <p>${games.length} partida${games.length > 1 ? 's' : ''}:</p>
     <ul>${games.map((g) => `<li>${esc(nombreCapitulo(g) || 'Partida sin datos')}</li>`).join('')}</ul>
-    <p class="muted">Se envía <strong>solo a la cuenta de Lichess «${CUENTA}»</strong>. Si el estudio no existe, se crea. Cada ronda va en su capítulo. Las partidas que ya estén no se repiten.</p>
+    <p class="muted">${user ? `Va a la cuenta de Lichess <strong>«${esc(user)}»</strong>.` : 'Va a la cuenta de Lichess con la que entres.'} Si el estudio no existe, se crea. Cada ronda va en su capítulo. Las partidas que ya estén no se repiten.</p>
     <label>Si hay que crearlo, que sea:
       <select id="vis"><option value="private">privado (solo tú)</option><option value="unlisted">oculto (quien tenga el enlace)</option><option value="public">público</option></select>
     </label>
-    <div class="row">${token && esMiCuenta(user) ? '<button class="primary" id="enviar">Enviar a Lichess</button>' : '<button class="primary" id="entrar">Entrar con Lichess y enviar</button>'}${VOLVER}</div>`;
+    ${user ? '' : '<label style="display:block;margin-top:12px">Tu usuario de Lichess: <input id="usuario" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="30"></label>'}
+    <div class="row">${token && user ? '<button class="primary" id="enviar">Enviar a Lichess</button>' : '<button class="primary" id="entrar">Entrar con Lichess y enviar</button>'}${VOLVER}</div>`;
   $('vis').value = vis;
   $('vis').onchange = (e) => localStorage.setItem(K.vis, e.target.value);
-  $('entrar')?.addEventListener('click', () => { localStorage.setItem(K.payload, JSON.stringify(payload)); login().catch(fail); });
+  $('entrar')?.addEventListener('click', () => {
+    const usuario = user || $('usuario').value.trim().replace(/^@/, '');
+    if (!usuario) { $('usuario').focus(); return; }
+    localStorage.setItem(K.payload, JSON.stringify(payload));
+    login(usuario).catch(fail);
+  });
   $('enviar')?.addEventListener('click', (e) => { e.target.disabled = true; send(payload, $('vis').value).catch(fail).finally(() => (e.target.disabled = false)); });
 }
 function fail(e) {
@@ -309,10 +321,17 @@ window.addEventListener('hashchange', () => location.reload());
   try { payload = decodePayload(location.hash); if (payload) localStorage.setItem(K.payload, JSON.stringify(payload)); }
   catch { $('resumen').innerHTML = '<p class="bad">El enlace está incompleto o dañado. Vuelve a pulsarlo desde la app.</p>'; return; }
   const params = new URLSearchParams(location.search);
+  if (params.has('salir')) { await salir(); location.replace(VOLVER ? '../' : redirectUri); return; }
+  if (params.has('entrar')) { // viene de la primera pantalla de la app: solo entrar, sin enviar nada
+    localStorage.removeItem(K.payload);
+    login(params.get('entrar')).catch(fail);
+    return;
+  }
   if (params.get('code')) {
     payload = JSON.parse(localStorage.getItem(K.payload) || 'null');
     try { await finishLogin(params); history.replaceState(null, '', redirectUri); }
     catch (e) { render(payload); fail(e); return; }
+    if (!payload && VOLVER) { location.replace('../'); return; }
     render(payload);
     if (payload) $('enviar')?.click(); // tras entrar, se envía directamente
     return;
