@@ -8,19 +8,21 @@
 /* Puente entre la app de partidas (artefacto de Claude) y los estudios de Lichess.
    Página estática: todo ocurre en el navegador con tu cuenta de Lichess; no hay servidor. */
 *{box-sizing:border-box}
-body{margin:0;font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#f3f1ec;color:#222}
-header{background:#2f3b2f;color:#fff;padding:12px 16px}
+:root{color-scheme:light dark;--fondo:light-dark(#edebe9,#161512);--papel:light-dark(#fff,#262421);--tinta:light-dark(#1f1e1c,#e2e0dd);--linea:light-dark(#d0cdc8,#45413c);--verde:#4b7a18}
+body{margin:0;font:16px/1.5 "Noto Sans",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--fondo);color:var(--tinta)}
+header{background:var(--papel);border-bottom:1px solid var(--linea);padding:12px 16px}
 h1{margin:0;font-size:1.15rem}
 main{max-width:620px;margin:0 auto;padding:16px}
-.panel{background:#fff;border-radius:8px;padding:14px;box-shadow:0 1px 3px rgba(0,0,0,.12);margin-bottom:14px}
+.panel{background:var(--papel);border-radius:6px;padding:14px;margin-bottom:14px}
+a:not(.btn){color:light-dark(#1769b5,#6db1f2)}
 h2{font-size:1rem;margin:0 0 8px}
-button,a.btn{font:inherit;min-height:44px;padding:8px 16px;border:1px solid #bbb;border-radius:6px;background:#fff;color:inherit;text-decoration:none;display:inline-flex;align-items:center;cursor:pointer}
-.primary{background:#2f3b2f!important;color:#fff!important;border-color:#2f3b2f!important;font-weight:600}
+button,a.btn{font:inherit;min-height:44px;padding:8px 16px;border:1px solid var(--linea);border-radius:6px;background:light-dark(#f5f4f2,#393632);color:inherit;text-decoration:none;display:inline-flex;align-items:center;cursor:pointer}
+.primary{background:var(--verde)!important;color:#fff!important;border-color:var(--verde)!important;box-shadow:0 3px 0 #375b10;font-weight:600}
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px}
 ul{padding-left:20px;margin:6px 0}
 li{margin:3px 0}
-.ok{color:#2b6e2f}.bad{color:#a02a1e}.muted{color:#666;font-size:.9rem}
-select,input{font:inherit;font-size:16px;padding:6px 8px;border:1px solid #bbb;border-radius:5px}
+.ok{color:light-dark(#3c6412,#9ac95c)}.bad{color:light-dark(#a02a1e,#ff9d92)}.muted{color:light-dark(#5f5c57,#a8a49e);font-size:.9rem}
+select,input{font:inherit;font-size:16px;padding:6px 8px;border:1px solid var(--linea);border-radius:5px;background:var(--fondo);color:inherit}
 </style>
 </head>
 <body>
